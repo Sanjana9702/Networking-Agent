@@ -1,13 +1,15 @@
 /**
- * Gmail integration via Gmail MCP at https://gmailmcp.googleapis.com/mcp/v1
+ * Gmail integration via Gmail REST API v1.
  *
- * Auth: Google OAuth2 with gmail.compose scope.
- * The access token is obtained via PKCE flow triggered by connectGmail().
+ * Auth: Google OAuth2 implicit flow with gmail.compose scope.
+ * The access token is obtained via connectGmail(), stored in sessionStorage,
+ * and picked up on return via handleOAuthCallback().
  */
 
-const MCP_ENDPOINT = 'https://gmailmcp.googleapis.com/mcp/v1'
+const GMAIL_API = 'https://www.googleapis.com/gmail/v1/users/me'
 const OAUTH_CLIENT_ID = import.meta.env.VITE_GOOGLE_OAUTH_CLIENT_ID
-const OAUTH_REDIRECT_URI = window.location.origin
+// Explicit redirect URI — must exactly match what's registered in Google Cloud Console
+const OAUTH_REDIRECT_URI = `${window.location.protocol}//${window.location.host}`
 const OAUTH_SCOPE = 'https://www.googleapis.com/auth/gmail.compose'
 
 // ─── Token storage ────────────────────────────────────────────────────────────
@@ -78,38 +80,49 @@ export function handleOAuthCallback() {
   return true
 }
 
-// ─── MCP call ─────────────────────────────────────────────────────────────────
+// ─── Gmail REST API ───────────────────────────────────────────────────────────
 
 /**
- * Creates a Gmail draft via the Gmail MCP endpoint.
+ * Encodes a draft email in RFC 2822 format, base64url-encoded for the Gmail API.
+ */
+function encodeDraft({ to, subject, body }) {
+  const message = [
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    '',
+    body,
+  ].join('\r\n')
+
+  // base64url encode (Gmail API requires URL-safe base64)
+  return btoa(unescape(encodeURIComponent(message)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '')
+}
+
+/**
+ * Creates a Gmail draft via the Gmail REST API v1.
  *
  * @param {object} opts
- * @param {string} opts.to        - Recipient email address
+ * @param {string} opts.to        - Recipient email address (leave blank for a blank draft)
  * @param {string} opts.subject   - Email subject line
  * @param {string} opts.body      - Plain-text body
- * @returns {Promise<object>}     - MCP tool call result
+ * @returns {Promise<object>}     - Gmail API draft resource
  */
 export async function saveGmailDraft({ to, subject, body }) {
   const token = getAccessToken()
   if (!token) throw new Error('Not connected to Gmail. Please sign in first.')
 
-  const payload = {
-    jsonrpc: '2.0',
-    id: Date.now(),
-    method: 'tools/call',
-    params: {
-      name: 'create_draft',
-      arguments: { to, subject, body },
-    },
-  }
+  const raw = encodeDraft({ to: to || '', subject, body })
 
-  const res = await fetch(MCP_ENDPOINT, {
+  const res = await fetch(`${GMAIL_API}/drafts`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ message: { raw } }),
   })
 
   if (res.status === 401) {
@@ -118,10 +131,9 @@ export async function saveGmailDraft({ to, subject, body }) {
   }
 
   if (!res.ok) {
-    throw new Error(`Gmail MCP request failed: ${res.status}`)
+    const err = await res.json().catch(() => ({}))
+    throw new Error(err?.error?.message || `Gmail API request failed: ${res.status}`)
   }
 
-  const data = await res.json()
-  if (data.error) throw new Error(data.error.message || 'Gmail MCP returned an error')
-  return data.result
+  return res.json()
 }
